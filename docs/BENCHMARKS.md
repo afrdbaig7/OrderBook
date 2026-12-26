@@ -317,7 +317,7 @@ Observed cost centres:
 | `insert` (resting limit) | 255 ns → 542 ns (10 → 100k levels) | BTreeMap descent + index insert; grows with tree height/cache misses |
 | `match_sweep` | ~95–189 ns **per maker filled** (~10–19 ns/qty) | linear fill/index-purge/delta emission, cache-efficient VecDeque consumption |
 | `cancel` | 378 ns → 4.86 µs (10 → 100k levels) | `VecDeque` O(n) removal + index + BTreeMap, cache-bound at depth |
-| server matching hot path | ≈25–30 ns/event (down from ≈470 ns) | JSON serialization, timestamping & WebSocket broadcast decoupled to broadcaster thread |
+| server matching hot path | 8.76M events/s (`FlatBook`) vs. 6.11M events/s (`OrderBook`) on 1M-trade `persist_load --no-persist` | Custom cache-line-padded wait-free `SpscRing` + inline `EventSink` decouples JSON/timestamping/WS/DB; note `receiver_count() == 0` skips JSON encoding in `persist_load` |
 
 ### Candidate Optimizations — Evaluated Against Data
 
@@ -389,3 +389,42 @@ cargo build --release -p server --bin server --bin e2e_latency
 cargo run --release -p server --bin server -- --port 8080 --feed-rate 20000 --seed 5 &
 cargo run --release -p server --bin e2e_latency -- --url ws://127.0.0.1:8080/ws --seconds 15
 ```
+
+## Extensions A/B, ITCH 5.0 Replay, Open-Loop UDP & WAL Durability (2026-12-21)
+
+Fresh release builds (`opt-level=3`, `lto="fat"`, `codegen-units=1`, `target-cpu=native`), Intel Core i5-12500H, Windows 11 (no `isolcpus`, no kernel bypass).
+
+### `bench ab` — `OrderIdIndex` vs. `OrderHandle`, `Vec<Event>` vs. `EventSink`, Warm vs. Cold LLC
+
+`tsc_ghz=3.110`, `empty_bracket_ns=23.47`, `iters=500,000`:
+
+| Variant | Batch Mean | p50 (incl. bracket) | p99 | p99.9 |
+|---|---|---|---|---|
+| `insert+cancel (IdIndex + Vec<Event>)` | 40.00 ns | 64 ns | 108 ns | 195 ns |
+| `insert+cancel (IdIndex + EventSink)` | 36.07 ns | 57 ns | 85 ns | 180 ns |
+| `insert+cancel (OrderHandle, no hash)` | **19.45 ns** | 47 ns | **66 ns** | **71 ns** |
+| `insert+cancel (handle, 16MiB cold cache)` (`n=5000`) | — | 875 ns | 3,721 ns | 10,559 ns |
+
+### `itch_replay` — Multi-Symbol Nasdaq ITCH 5.0 Decoder + `MultiSymbolBook`
+
+- **Source**: `synthetic-itch(symbols=64)` (65,498,467 bytes, 2,000,000 length-prefixed frames — **not** historical Nasdaq data; pass `--itch-file <path>` to replay real Nasdaq files)
+- **Result**: `elapsed_s=0.283`, **`throughput_msgs_s=7,073,034`**, `ns_per_msg=141.4`, `adds=1,100,399 deletes=400,481 cancels=199,644 execs=199,627 replaces=99,849`, `decode_errors=0 book_errors=0`
+- **Sampled latency** (every 64th msg): `p50=100ns p99=700ns p99.9=1500ns`
+
+### `udp_t2t` — Loopback UDP (48 B Binary + CRC32 + `RiskGate` + `FlatBook` + `WalWriter`)
+
+| Mode | Rate | Count | Throughput | p50 | p90 | p99 | p99.9 | Max |
+|---|---|---|---|---|---|---|---|---|
+| `Disabled`, `handle_only=true` | 0 (closed-loop) | 20,000 | 28,396 ops/s | 29.31 µs | 43.90 µs | 120.06 µs | 176.51 µs | 247.68 µs |
+| `Disabled`, `handle_only=true`, cold LLC | 0 (closed-loop) | 2,000 | 562 ops/s | 121.34 µs | 229.50 µs | 307.97 µs | 380.42 µs | 532.99 µs |
+| `StrictSync` (`sync_data()`), `handle_only=true` | 0 (closed-loop) | 500 | 980 ops/s | 940.03 µs | 1,344.51 µs | 1,980.41 µs | 4,050.94 µs | 4,050.94 µs |
+| `Disabled`, `handle_only=true` | 20,000/s (open-loop) | 20,000 | 20,000 ops/s | 120.83 µs | 22.87 ms | 27.21 ms | 28.59 ms | 28.72 ms |
+| `Async` WAL, `handle_only=true` | 20,000/s (open-loop) | 20,000 | 20,000 ops/s | 165.12 µs | 20.46 ms | 29.21 ms | 30.83 ms | 30.92 ms |
+
+*Limitations:* Windows kernel loopback UDP (no DPDK/AF_XDP/physical NIC). Open-loop 20,000/s runs show OS preemption/queueing tail spikes because the Windows host has no core isolation. Run `ENGINE_CORE=2 bash scripts/linux_perf.sh` on bare-metal Linux to collect hardware `perf stat` counters (cycles, IPC, branch misses, L1d/LLC/dTLB misses) and flamegraphs.
+
+### `persist_load` — 1M Target Trades (Wait-Free `SpscRing` + Inline `EventSink`)
+
+- `engine=reference --no-persist`: `elapsed_ms=634.9 events=3,877,503 trades=1,102,587 commands_per_sec=2,341,871 events_per_sec=6,106,850 trades_per_sec=1,736,513`
+- `engine=flat --no-persist --flat-max-orders 262144`: `elapsed_ms=461.0 events=4,039,462 trades=1,152,809 commands_per_sec=3,355,693 events_per_sec=8,762,807 trades_per_sec=2,500,789`
+- Note: default `--flat-max-orders 16384` overflows (`ArenaFull(16384)`) during unpaced 1M-trade bursts on seed 42; always size `--flat-max-orders` for the workload. Both runs execute with `broadcast.receiver_count() == 0` (JSON encoding skipped).

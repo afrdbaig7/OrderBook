@@ -2,13 +2,14 @@
 
 An experimental ultra-low latency Rust matching engine with a synthetic market-data dashboard. Built to explore deterministic execution semantics, stream reconstruction, failure recovery, and real-time continuous aggregation.
 
-> ⚡ **Performance Highlights (Intel Core i5-12500H, Hardware Invariant TSC)**:
-> * **14.00 ns** limit order insertion (~71.4 Mops/s batch mean; single-op p50 bracket-adjusted: **16–22 ns**, ~18× faster than baseline)
-> * **17.67 ns** constant-time cancellation ($\mathcal{O}(1)$ intrusive doubly-linked list nodes, ~30× to 150× faster)
-> * **< 20 ns** command ingress pickup via adaptive hardware PAUSE spin loop (>100× reduction in idle wake latency)
-> * **0 dynamic heap allocations** on the matching hot path (preallocated arena + bitmapped price ladder)
-> * **10.27M events/second** peak decoupled server throughput (~4.8× gain over legacy 2.13M/s single-thread formatting loop); **116.9k events/s** sustained zero-loss continuous TimescaleDB persistence
-> * **Full details & 1,000,000-operation percentiles (p50/p99/p99.9)** in [Verified Benchmarks](#verified-benchmarks)
+> ⚡ **Verifiable Proof Highlights ([`docs/PROOF_REPORT.md`](docs/PROOF_REPORT.md) · [`NASDAQ_ITCH_REPORT.md`](docs/NASDAQ_ITCH_REPORT.md) · [`DST_CHAOS_REPORT.md`](docs/DST_CHAOS_REPORT.md) · [`MM_LAB_REPORT.md`](docs/MM_LAB_REPORT.md) · Intel Core i5-12500H, Windows 11, no `isolcpus`/kernel bypass)**:
+> * **Full-Day Historical Nasdaq ITCH 5.0 (`01302020`, `12.06 GiB`)**: Replayed **`423,285,709` real market records** across **`8,900` symbols** (`sha256: a324b2cc6daa0992...`) in **`138.17 s` (`3,063,486 msgs/s`)** — or **`2,951,808 msgs/s`** (`143.40 s`) with concurrent in-process SHA-256 — **`0` decode errors, `0` book errors**, `1.174B` executed shares, **`AAPL` `adj_p50=210.6 ns`** (`QQQ`/`AAPL` close cleanly at `resting=0`)
+> * **Live Exchange Reconciliation (`BTCUSDT`)**: **`5,968` levels reconciled** across 3 real Binance snapshots (`sha256: 42c7a3e7...`) — **`0` price mismatches, `0` qty mismatches, `0` sequence gaps, `0` crossed books** (`32` outer-edge levels >rank 1000 counted separately)
+> * **Track 1 — L3 Engine & Micro-Benchmarks**: **`20.00 ns`** `insert + cancel` batch mean via generation-checked `OrderHandle` (`IdIndex + Vec<Event>` `38.95 ns` → `IdIndex + EventSink` `25.19 ns` → `OrderHandle` `20.00 ns`; p99 `73 ns`, p99.9 `105 ns`, p99.99 `1,184 ns`; **0 heap allocs**; cold 32 MiB LLC **`523 ns`** p50); **2,195× faster at 100k resting orders** (`28 ns` vs. `61,471 ns` `VecDeque`); 5M synthetic ITCH frames run at **`4,466,853 msgs/s`** (`p50=183 ns`)
+> * **Track 2 — Deterministic Chaos Exchange (DST) & Verified OMS ([`DST_CHAOS_REPORT.md`](docs/DST_CHAOS_REPORT.md))**: **`1,000` seeds × `500` steps (`500,000` chaotic steps)** wrapping real `FlatBook` with 8% drops, 10% duplicates, rate limits, partial fills & `5,889` disconnects — **seed-42 SHA-256 deterministic** (`039865bd7f0f78b0`), **`0` live phantom/double-counted fills, `0` ghost positions, `0` double-hedges, `0` overfills, `0` terminal resurrections** (`6,564` dup execs caught, `40,614` hedges fenced)
+> * **Track 3 — Queue-Aware Market-Making Lab ([`MM_LAB_REPORT.md`](docs/MM_LAB_REPORT.md))**: FIFO `qty_ahead` queue + informed/uninformed regimes + common-random-numbers latency sweep (`0 µs → 20 ms`, exact P&L identity `< 1e-6`) — naive symmetric **per-session Sharpe collapses (`<= 0`) at `200 µs`** (`+0.05 → -0.36`); Avellaneda-Stoikov cuts mean loss and max drawdown by >50% at every stale latency (`2` SVGs)
+> * **Open-Loop SPSC, Durable WAL & Linux `AF_XDP`**: **`259–629 ns` p50** wait-free SPSC round-trip across two pinned cores up to **12.35M rt/s** (`90%` load, p99.99 `15,831 ns`); **`217,953 ops/s` crash-safe WAL** (`GroupCommit(256)`, **245× faster** than `StrictSync` `890 ops/s`, subprocess `exit 137` SHA-256 `8f3befd38f03ecc8`); Linux `AF_XDP` UMEM RX→TX harness ([`xdp_t2t.rs`](crates/server/src/bin/xdp_t2t.rs) + [`RUN_ON_LINUX.md`](docs/RUN_ON_LINUX.md)) ready for bare-metal Linux measurement
+> * **Differential Parity & Safe Rust**: **`10,000` commands / `25,309` events** match `OrderBook` byte-for-byte; `#![forbid(unsafe_code)]` across `engine` (incl. `oms.rs`), `feed`, and `replay` — isolated kernel `SafeMasked` **`2.62 ns`** vs `UnsafeUnchecked` **`2.02 ns`** (`+0.60 ns`)
 
 ---
 
@@ -57,11 +58,13 @@ The matching engine crate ([`crates/engine`](crates/engine)) provides two distin
 
 ### Architectural Pillars of `FlatBook`
 
-* **Hierarchical 2-Level Bitmapped Price Discovery**: Resolves Best Bid and Best Ask in ~1 CPU cycle using portable CPU bit-scan intrinsics (`trailing_zeros` for asks, `leading_zeros` for bids) across 64-bit words and a summary bitmask.
-* **Preallocated Contiguous Order Arena**: Resting orders are stored in a contiguous `Box<[Slot]>`. A singly-linked free list provides $\mathcal{O}(1)$ slot allocation and reuse without memory fragmentation.
-* **Intrusive Doubly-Linked Queue Nodes**: Orders at each price level form an intrusive doubly-linked list using 32-bit indices (`prev`/`next`). This enables **constant-time $\mathcal{O}(1)$ cancellations and amends at any position in the queue** (front, middle, or tail), completely eliminating the $\mathcal{O}(n)$ queue search of `VecDeque` implementations.
-* **Tombstone-Free Backward-Shift Deletion**: The `OrderId` to slot index mapping uses an open-addressing hash table with backward-shift deletion. Deletions fill gaps immediately, guaranteeing zero tombstones and preventing probe chain degradation over millions of cycles.
-* **Caller-Owned Reusable Event Buffers**: `submit_limit_into`, `modify_into`, and `cancel_into` write directly into preallocated caller-owned buffers, guaranteeing **0 bytes of dynamic heap allocation** during order execution.
+* **Hierarchical 2-Level Bitmapped Price Discovery**: Resolves Best Bid and Best Ask via CPU bit-scan intrinsics (`trailing_zeros` for asks, `leading_zeros` for bids) across an inlined 64-word bitmap (`[u64; 64]`) and summary mask with `& 63` word masking.
+* **Preallocated Contiguous Order Arena (32 B Cache-Aligned Slots)**: Resting orders are stored in a contiguous `Box<[Slot]>` (`#[repr(C, align(32))]`), with parallel `generations` and owner/index metadata arrays so `Slot` stays strictly 32 bytes.
+* **Generation-Checked `OrderHandle` (Hash-Free O(1) Cancel/Modify)**: Returning `OrderHandle { slot, gen }` in acks eliminates the SplitMix64 hash + linear probe on cancel/amend and prevents ABA bugs on slot reuse. Optional `OrderIdIndex` (tombstone-free backward-shift deletion) remains available for ID-based APIs and full `OrderBook` parity.
+* **Dynamic Zero-Allocation Window Recentering**: Optional `set_auto_recenter(true)` shifts occupied ticks in-place and rebuilds the bitmap when prices drift outside the initial window (fails explicitly with `PriceOutOfWindow` only if live orders span wider than `tick_count`).
+* **Exchange Order Semantics**: Supports `GTC`, `IOC`, `FOK`, and `PostOnly` time-in-force qualifiers, plus Self-Trade Prevention (`CancelResting`, `CancelTaker`, `CancelBoth`).
+* **Inline `EventSink` Trait & Dense `MultiSymbolBook`**: Generic `EventSink` emits events inline directly into a wait-free SPSC ring (or `NoopSink` / `Vec<Event>`). `MultiSymbolBook` routes symbols by dense array index (`stock_locate: u16`) with no `HashMap` on the symbol-lookup path.
+* **Intrusive Doubly-Linked Queue Nodes**: Orders at each price level form an intrusive doubly-linked list using 32-bit indices (`prev`/`next`), giving constant-time $\mathcal{O}(1)$ cancellations and amends at any queue position.
 
 ### `FlatBook` Benchmark Performance (1,000,000 Operations)
 
@@ -91,9 +94,59 @@ Measured on Intel Core i5-12500H using hardware invariant TSC cycles (`_mm_lfenc
   ```bash
   cargo run --release -p replay -- verify docs/recordings/basic.recording.jsonl --engine flat
   ```
-* **Run Hardware TSC Benchmarks**:
+* **Run Hardware TSC Benchmarks & A/B Comparisons**:
   ```bash
   cargo run --release -p bench -- evaluate --samples 1000000
+  cargo run --release -p bench -- ab --iters 500000
+  ```
+* **Run Streaming Multi-Symbol Nasdaq ITCH 5.0 Replay** (pipelined 4 MiB chunk I/O, `FastOrderMap`, lossless hybrid `FlatBook` + `FarWing`, parallel SHA-256, `p99.99`, `--track-symbol`):
+  ```bash
+  # Download official public full-day Nasdaq TotalView-ITCH 5.0 file (12.06 GiB extracted):
+  python scripts/fetch_nasdaq_itch.py \
+    --url "https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/01302020.NASDAQ_ITCH50.gz" \
+    --out "data/01302020.NASDAQ_ITCH50.gz" --workers 16 --extract
+
+  # Replay full 423.3M-record file with SHA-256 verification and AAPL tracking:
+  cargo run --release -p server --bin itch_replay -- \
+    --itch-file data/01302020.NASDAQ_ITCH50 --verify-sha256 --track-symbol AAPL --json-out docs/nasdaq_01302020_summary.json
+
+  # Or run a standalone synthetic 5M-message benchmark (no download required):
+  cargo run --release -p server --bin itch_replay -- --generate 5000000 --symbols 128 --json-out docs/itch_replay_summary.json
+  ```
+  Full results in [`docs/NASDAQ_ITCH_REPORT.md`](docs/NASDAQ_ITCH_REPORT.md).
+* **Run Deterministic Chaos Exchange Simulator (DST + Verified OMS)**:
+  ```bash
+  cargo run --release -p server --bin chaos_sim -- --seeds 1000 --steps 500 --out-dir docs
+  ```
+  Generates [`docs/DST_CHAOS_REPORT.md`](docs/DST_CHAOS_REPORT.md) and [`docs/dst_chaos_results.json`](docs/dst_chaos_results.json).
+* **Run Queue-Aware Market-Making & Adverse Selection Lab**:
+  ```bash
+  cargo run --release -p server --bin mm_lab -- --sessions 24 --events 15000 --out-dir docs
+  ```
+  Generates [`docs/MM_LAB_REPORT.md`](docs/MM_LAB_REPORT.md), [`docs/mm_lab_results.json`](docs/mm_lab_results.json), and 2 SVGs in `docs/charts/`.
+* **Run Linux `AF_XDP` Zero-Copy RX→TX & CPU Flamegraphs** *(Linux only; see [`docs/RUN_ON_LINUX.md`](docs/RUN_ON_LINUX.md))*:
+  ```bash
+  SERVER_CORE=2 CLIENT_CORE=4 COUNT=100000 sudo -E bash scripts/run_af_xdp.sh
+  ```
+* **Run Open-Loop Binary UDP Tick-to-Trade & WAL Durability Benchmark**:
+  ```bash
+  cargo run --release -p server --bin udp_t2t -- --count 20000 --rate 20000 --wal-mode disabled --handle-only
+  cargo run --release -p server --bin udp_t2t -- --count 20000 --rate 20000 --wal-mode async --handle-only
+  cargo run --release -p server --bin udp_t2t -- --count 500 --rate 0 --wal-mode strict-sync --handle-only
+  ```
+* **Run the Full Reproducible Proof Bundle (Parity + Crash-Kill WAL + Adversity Matrix + 5 SVG Charts)**:
+  ```bash
+  cargo run --release -p server --bin proof_run -- --out-dir docs
+  ```
+  Generates [`docs/PROOF_REPORT.md`](docs/PROOF_REPORT.md), [`docs/proof_results.json`](docs/proof_results.json), and 5 vector charts in `docs/charts/`.
+* **Capture & Reconcile Real Live Binance Spot L2 Data**:
+  ```bash
+  python scripts/capture_binance.py --symbol BTCUSDT --seconds 15 --snap-interval 5 --output docs/captures/btcusdt_live.obcap
+  cargo run --release -p server --bin verify_capture -- --file docs/captures/btcusdt_live.obcap
+  ```
+* **Run Linux Hardware-Counter Profiling (`perf stat` / `perf record`)**:
+  ```bash
+  ENGINE_CORE=2 bash scripts/linux_perf.sh
   ```
 
 ---
@@ -125,21 +178,20 @@ The matching core is isolated from network I/O, asynchronous execution, and data
 
 | Component | Path | Responsibility |
 |---|---|---|
-| **`engine`** | [`crates/engine`](crates/engine) | Pure matching core enforcing `#![forbid(unsafe_code)]`. Contains both reference [`OrderBook`](crates/engine/src/book.rs) (`BTreeMap` + `VecDeque`) and ultra-low latency, zero-allocation [`FlatBook`](crates/engine/src/flat/mod.rs) (preallocated order arena, 2-level bitmapped price ladder, open-addressing index). |
-| **`feed`** | [`crates/feed`](crates/feed) | Wire protocol serialization, deterministic synthetic order flow, and reference client-side book reconstruction (`ClientBook`). Enforces `#![forbid(unsafe_code)]`. |
-| **`server`** | [`crates/server`](crates/server) | Dedicated OS matching thread decoupled from Tokio async runtime via lock-free SPSC event ring, dedicated broadcaster thread, adaptive busy-spin ingress, CPU core pinning (Windows & Linux), WebSocket/HTTP endpoints, and batched TimescaleDB writer. |
+| **`engine`** | [`crates/engine`](crates/engine) | Pure matching core enforcing `#![forbid(unsafe_code)]`. Contains reference [`OrderBook`](crates/engine/src/book.rs) (`BTreeMap` + `VecDeque`), ultra-low latency [`FlatBook`](crates/engine/src/flat/mod.rs) (32 B arena, bitmapped ladder, generation-checked `OrderHandle`, `IOC`/`FOK`/`PostOnly`, STP, auto-recentering), [`MultiSymbolBook`](crates/engine/src/multi.rs), inline [`EventSink`](crates/engine/src/sink.rs), and [`Oms`](crates/engine/src/oms.rs). |
+| **`feed`** | [`crates/feed`](crates/feed) | Wire protocol serialization, deterministic synthetic order flow, client book reconstruction (`ClientBook`), and zero-copy Nasdaq TotalView-ITCH 5.0 decoder/encoders ([`itch.rs`](crates/feed/src/itch.rs)). Enforces `#![forbid(unsafe_code)]`. |
+| **`server`** | [`crates/server`](crates/server) | Dedicated OS matching thread decoupled via wait-free [`SpscRing`](crates/server/src/spsc.rs), broadcaster & DB writer threads, core pinning, [`RiskGate`](crates/server/src/risk.rs), [`WalWriter`](crates/server/src/wal.rs) (`GroupCommit` / `StrictSync`), 48 B binary UDP/Linux `AF_XDP` harnesses ([`udp_t2t`](crates/server/src/bin/udp_t2t.rs), [`xdp_t2t`](crates/server/src/bin/xdp_t2t.rs)), full-day [`itch_replay`](crates/server/src/bin/itch_replay.rs), [`chaos_sim`](crates/server/src/bin/chaos_sim.rs), [`mm_lab`](crates/server/src/bin/mm_lab.rs), and [`proof_run`](crates/server/src/bin/proof_run.rs). |
 | **`bench`** | [`crates/bench`](crates/bench) | Criterion micro-benchmarks, hardware invariant TSC timer (`_mm_lfence` + `__rdtscp`), HDR histogram latency harness, and micro-architectural profiler. |
 | **`replay`** | [`crates/replay`](crates/replay) | Offline command recording and verification of engine events and final state. |
 | **`web`** | [`web`](web) | Vite, React, and TypeScript dashboard: live depth ladder, trade tape, 1s candlestick chart (`lightweight-charts`), and feed rate control. |
 
 ### Synchronization & Backpressure Model
 
-* **Decoupled Matching & Broadcasting**: The matching core executes with zero heap allocations, pushing raw binary `Event`s directly into a preallocated SPSC ring buffer. JSON serialization, `now_ms()` timestamping syscalls, and WebSocket channel sends are offloaded to an independent broadcaster thread.
-* **Adaptive Busy-Spin Ingress**: The engine thread employs hardware `spin_loop` (PAUSE instructions) on command ingress for sub-microsecond burst responsiveness without futex sleep/wake penalties, while falling back to short sleep during prolonged idle periods.
-* **Dedicated CPU Core Pinning**: The engine thread supports deterministic CPU core affinity pinning on both Windows (`SetThreadAffinityMask`) and Linux (`sched_setaffinity`) via `--engine-core <id>`.
-* **WebSocket Backpressure**: Live market events are broadcast through a bounded ring buffer (`BROADCAST_CAPACITY = 65,536`). If a slow consumer lags behind the buffer capacity, the server closes the connection, forcing the client to reconnect and resynchronize with a fresh snapshot.
-* **Persistence Decoupling**: Executed trades are buffered in a bounded channel (`PERSIST_CAPACITY = 100,000`). If TimescaleDB falls behind, incoming trades are dropped and counted in the `persistence_drops` metric—disk I/O never blocks order matching.
-* **Persistence Scope**: TimescaleDB stores executed trade market data and generates 1-second continuous aggregate candles (`candles_1s`). It is an analytical market-data store, **not** an order-level transaction journal or crash-recovery ledger.
+* **Wait-Free SPSC Ring & Decoupled Broadcasting**: The matching thread owns a custom cache-line-padded (`#[repr(align(64))]`) wait-free SPSC ring buffer (`crates/server/src/spsc.rs`, `Acquire`/`Release` ordering with cached shadow indices) connecting matching directly to the broadcaster thread via inline `EventSink`. JSON serialization, `now_ms()` timestamping, and WebSocket sends stay off the matching thread. (The multi-producer control/feed ingress channel still uses bounded `crossbeam-channel`.)
+* **Adaptive Busy-Spin Ingress**: The engine thread uses `std::hint::spin_loop()` (`PAUSE`) on command ingress with timed backoff during sustained idle periods; `--busy-spin` disables backoff for isolated cores.
+* **Dedicated CPU Core Pinning**: Supports thread affinity pinning on Windows (`SetThreadAffinityMask`) and Linux (`sched_setaffinity`, bounded to `CPU_SETSIZE = 1024`) via `--engine-core <id>`.
+* **Low-Latency Modules (`server`)**: Also includes a fixed 48-byte binary wire protocol with CRC32 (`binary_wire.rs`), zero-alloc inline pre-trade risk gate (`risk.rs`), and append-only CRC32-verified WAL with snapshots and crash-safe tail recovery (`wal.rs`, modes: `Disabled`, `Async`, `GroupCommit`, `StrictSync`).
+* **Cold-Path Observability (WebSocket & TimescaleDB)**: The React dashboard and TimescaleDB continuous aggregate (`candles_1s`) act strictly as the cold-path visualization and analytical store — **not** a crash-recovery ledger. Slow WebSocket consumers (`BROADCAST_CAPACITY = 65,536`) disconnect and resync; saturated DB channels (`PERSIST_CAPACITY = 100,000`) drop and count trades via `persistence_drops`.
 
 ---
 
@@ -208,26 +260,56 @@ Historical baseline single-threaded CPU execution time of library calls on [`Ord
 
 * **Queue Length Cancellation Scaling**: In [`OrderBook`](crates/engine/src/book.rs), orders at a single price level are stored in a `VecDeque`, requiring an $O(n)$ search to cancel mid-queue (4 orders: ~350 ns; 50 orders: ~580 ns; 500 orders: ~2.8 µs). [`FlatBook`](crates/engine/src/flat/mod.rs) replaces this with intrusive doubly-linked list nodes, achieving constant-time $O(1)$ cancellation across all queue positions.
 
-### 4. Server Throughput & Latency Architecture Comparison
+### 4. Architectural A/B Benchmarks (`bench ab`, ITCH 5.0, Server Pipeline & Loopback UDP)
 
-Matching throughput and latency measured across the server pipeline with `cargo run --release -p server --bin persist_load`:
+All numbers below were measured directly on Intel Core i5-12500H, Windows 11, `--release` (`lto="fat"`, `codegen-units=1`, `target-cpu=native`), with **no** `isolcpus` and **no** kernel bypass. Linux `perf stat` / `perf record` counters are pending execution on bare-metal Linux via [`scripts/linux_perf.sh`](scripts/linux_perf.sh).
 
-#### Latency & Throughput Improvements (Before vs. After Optimization)
+#### A. `FlatBook` A/B Micro-Benchmarks (`cargo run --release -p bench -- ab --iters 500000`)
 
-| Metric / Path | Before Optimization | After Decoupled & Low-Latency Architecture | Improvement |
-|---|---|---|---|
-| **Command Ingress Pickup (Idle to Wake)** | **2,000–10,000 ns** (2–10 µs futex sleep/wake) | **< 20 ns** (adaptive `PAUSE` spin loop) | **>100× to 500× lower latency** |
-| **Server Matching Hot Path Overhead** | **≈ 470 ns / event** (JSON encode, `now_ms`, 3 `Arc`/String allocs) | **≈ 25–30 ns / event** (raw binary SPSC push) | **~15× to 18× lower latency** |
-| **Matching Core Operation (`FlatBook`)** | **255–542 ns** (`OrderBook` BTreeMap insert) | **14.00 ns** batch mean / **31–37 ns** p50 | **~18× faster** |
-| **Order Cancel / Amend** | **378–4,860 ns** ($\mathcal{O}(n)$ queue search at depth) | **15–22 ns** ($\mathcal{O}(1)$ intrusive doubly-linked list) | **~15× to 150× faster** |
-| **Decoupled Server Pipeline Peak Throughput** | **2.13M events/s** | **10.27M events/s** | **~4.8× higher throughput** |
+Measured with serialized hardware invariant TSC (`3.110 GHz`, empty bracket overhead `23.47 ns`):
 
-#### Persistence Overhead Baseline (Reference `OrderBook`, Unpaced & Sustained)
+| Variant | Batch Mean (Pair) | p50 (incl. bracket) | p99 | p99.9 |
+|---|---|---|---|---|
+| `insert + cancel` (`IdIndex` + `Vec<Event>`) | **40.00 ns** | 64 ns | 108 ns | 195 ns |
+| `insert + cancel` (`IdIndex` + inline `EventSink`) | **36.07 ns** | 57 ns | 85 ns | 180 ns |
+| `insert + cancel` (`OrderHandle`, zero hash + `EventSink`) | **19.45 ns** | 47 ns | **66 ns** | **71 ns** |
+| `insert + cancel` (`OrderHandle`, 16 MiB cold LLC, `n=5000`) | — | **875 ns** | 3,721 ns | 10,559 ns |
 
-* **Legacy Engine Standalone (Arm A - no writer)**: **2,133,230 events/second** (821,246 commands/s)
-* **Legacy Engine with TimescaleDB Writer (Arm B - unpaced burst)**: **2,139,451 events/second** ($\pm 0.3\%$ difference; 103,000 trades persisted, 878,011 backpressure drops due to bounded channel saturation)
-* **Decoupled Server Pipeline (`--no-persist`)**: **10,270,160 events/second** (3,949,584 commands/s) with reference engine; **8,105,501 events/second** (3,111,662 commands/s) with `FlatBook`.
-* **Sustained Zero-Drop Persistence Run (`--rate 45000`)**: **116,911 events/second** (44,999 commands/s) with **1,000,082 trades persisted and 0 dropped trades**.
+#### B. Full-Day Historical Nasdaq ITCH 5.0 Replay ([`docs/NASDAQ_ITCH_REPORT.md`](docs/NASDAQ_ITCH_REPORT.md))
+
+* **Real Market Dataset (`01302020.NASDAQ_ITCH50`)**: **`423,285,709` records** across **`8,900` active symbols** (`12,952,050,754` bytes / `12.063 GiB`, SHA-256 `a324b2cc6daa0992e411d021b1f714cbc614dc5d1d3f2828b19b79d3f9fbe75b`), executing `1,174,211,359` shares with **`0` decode errors** and **`0` book errors** (`QQQ` & `AAPL` finish EOD at `resting=0`).
+  * **Peak unhashed replay throughput:** **`3,063,486 msgs/s`** (`138.171 s`, `326.4 ns/msg`).
+  * **With parallel inline FIPS 180-4 SHA-256 (`--verify-sha256`):** **`2,951,808 msgs/s`** (`143.399 s`, `338.8 ns/msg`); sampled global latency **`p50 = 276 ns | p99 = 1,337 ns | p99.9 = 8,647 ns | p99.99 = 129,855 ns`**; **`AAPL`** (`1,993,352` msgs, 70% inside `FlatBook`): **`adj_p50 = 210.6 ns`** (`raw = 226 ns`, `p99 = 1,194 ns`). Raw JSON: [`docs/nasdaq_01302020_summary.json`](docs/nasdaq_01302020_summary.json).
+* **Standalone Synthetic Benchmark (`--generate 5000000 --symbols 128`)**: **`4,466,853 msgs/s`** (`223.9 ns/msg`, `1.119 s`, `p50 = 183 ns | p99 = 758 ns | p99.9 = 1,202 ns | p99.99 = 122,303 ns`, `0` errors). Raw JSON: [`docs/itch_replay_summary.json`](docs/itch_replay_summary.json).
+
+#### C. Decoupled Server Pipeline (`persist_load`, 1,000,000 target trades, wait-free `SpscRing` + `EventSink`)
+
+| Run | Duration | Commands/s | Events/s | Trades/s | Notes |
+|---|---|---|---|---|---|
+| Reference `OrderBook` (`--no-persist`) | 634.9 ms | 2,341,871 | **6,106,850** | 1,736,513 | `receiver_count() == 0` (JSON encode skipped) |
+| `FlatBook` (`--no-persist --flat-max-orders 262144`) | 461.0 ms | 3,355,693 | **8,762,807** | 2,500,789 | `receiver_count() == 0` (JSON encode skipped) |
+| Legacy single-thread `OrderBook` (historical Arm A) | — | 821,246 | 2,133,230 | — | Included inline JSON encode + `now_ms()` |
+| Legacy single-thread `OrderBook` (historical Arm B, DB writer) | — | — | 2,139,451 | — | 103,000 persisted; 878,011 backpressure drops |
+| Sustained zero-drop TimescaleDB (`--rate 45000`, historical) | — | 44,999 | **116,911** | — | 1,000,082 trades persisted, **0 drops** |
+
+#### D. Binary UDP Loopback Tick-to-Trade & WAL Durability (`udp_t2t`, 48 B frame + CRC32 + `RiskGate` + `FlatBook`)
+
+*Traverses the Windows OS kernel loopback UDP stack (NOT DPDK / AF_XDP / physical NIC).*
+
+| Mode | Rate | Throughput | p50 | p90 | p99 | p99.9 | Max |
+|---|---|---|---|---|---|---|---|
+| `Disabled` WAL, `handle_only=true` (closed-loop) | unpaced | 28,396 ops/s | **29.31 µs** | 43.90 µs | 120.06 µs | 176.51 µs | 247.68 µs |
+| `Disabled` WAL, `handle_only=true`, 16 MiB cold cache | unpaced | 562 ops/s | **121.34 µs** | 229.50 µs | 307.97 µs | 380.42 µs | 532.99 µs |
+| `StrictSync` WAL (`sync_data()` per command) | unpaced | 980 ops/s | **940.03 µs** | 1,344.51 µs | 1,980.41 µs | 4,050.94 µs | 4,050.94 µs |
+| `Disabled` WAL, `handle_only=true` (open-loop) | 20,000/s | 20,000 ops/s | **120.83 µs** | 22.87 ms | 27.21 ms | 28.59 ms | 28.72 ms |
+| `Async` WAL (SPSC writer thread, open-loop) | 20,000/s | 20,000 ops/s | **165.12 µs** | 20.46 ms | 29.21 ms | 30.83 ms | 30.92 ms |
+
+*Open-loop tail note:* Under a fixed 20,000/s arrival schedule on unisolated Windows 11, sender/OS scheduling preemption accumulates into multi-millisecond queueing delay (exposed directly because the harness avoids coordinated omission). Run [`scripts/linux_perf.sh`](scripts/linux_perf.sh) on an isolated Linux core to measure true jitter without OS preemption.
+
+#### E. Deterministic Exchange Chaos Simulator & Queue-Aware Market-Making Lab
+
+* **DST Chaos Exchange ([`docs/DST_CHAOS_REPORT.md`](docs/DST_CHAOS_REPORT.md))**: Across `1,000` seeds × `500` steps (`500,000` virtual-clock steps wrapping real `FlatBook`), absorbs `16,527` inbound drops, `152,238` outbound drops, `26,830` duplicate reports (`6,564` dup execs caught by OMS), `29,371` stale racing events, `22,151` rate-limit rejects, and `5,889` disconnects (`40,614` hedges fenced) with **`0` live phantom/double-counted fills, `0` ghost positions, `0` double-hedges, `0` overfills, `0` terminal resurrections**, and **seed-42 SHA-256 determinism** (`039865bd7f0f78b0`). Raw JSON: [`docs/dst_chaos_results.json`](docs/dst_chaos_results.json).
+* **Queue-Aware MM Lab ([`docs/MM_LAB_REPORT.md`](docs/MM_LAB_REPORT.md))**: Common-random-numbers sweep (`0 µs → 20 ms`, `24` sessions × `15,000` events, FIFO `qty_ahead`, `20 ms` markout horizon, exact P&L identity verified `< 1e-6`) shows naive symmetric per-session Sharpe collapses (`<= 0`) at **`200 µs` one-way latency** (`+0.05` → `-0.36` → `-1.62` at `5 ms`), while Avellaneda-Stoikov inventory skewing cuts mean loss and max drawdown by `>50%` at every stale latency. Charts: [`mm_sharpe_collapse.svg`](docs/charts/mm_sharpe_collapse.svg) · [`mm_pnl_decomp.svg`](docs/charts/mm_pnl_decomp.svg).
 
 ### 5. End-to-End WebSocket Delivery Latency (HDR Histogram)
 
@@ -355,7 +437,7 @@ The test suite explicitly establishes what is verified versus what is out of sco
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# All workspace tests (44 engine tests, 14 feed tests, server e2e + graceful shutdown)
+# All workspace tests (94 engine, 16 feed, 22 replay, and 18 server unit + e2e/shutdown tests)
 cargo test --workspace
 
 # Database persistence & continuous aggregate migration test (requires TimescaleDB on 5434)
@@ -394,15 +476,13 @@ The server enforces strict input boundaries:
 
 ## Known Limitations & Non-Goals
 
-To maintain clear architectural boundaries and high code quality:
-1. **Single Symbol**: The matching core maintains a single order book; multi-asset routing is not currently implemented.
-2. **Synthetic Order Flow**: Market data is driven by a deterministic in-process synthetic generator, not an ITCH/OUCH, FIX, or live exchange gateway.
-3. **Discrete Orders vs. Aggregate L2**: The generator produces discrete limit and cancel orders (L3); public exchange feeds (such as Binance `depthUpdate`) stream aggregated price-level volumes (L2) and require a separate order-reconstruction path.
-4. **JSON Wire Protocol**: WebSocket frames use tagged JSON text rather than binary serialization (e.g. SBE, FlatBuffers).
-5. **O(n) Cancellation**: Orders within a single price level are stored in a `VecDeque`, making cancellation $O(n)$ in level depth.
-6. **Localhost Latency**: Benchmarks reflect loopback communication on a single workstation, not real-world wide-area network latency.
-7. **Deterministic Candle Sequencing**: In `candles_1s`, `open` and `close` use `first(price, seq)` and `last(price, seq)` to sequence trades deterministically by monotonic sequence number when multiple trades execute within the same millisecond timestamp. Real-time aggregation is enabled (`materialized_only = false`) so queries incorporate raw trades from the live unmaterialized edge.
-8. **Duplicate Order IDs**: A duplicate `OrderId` is rejected while it rests in the book. If an order has already fully filled or been cancelled and removed, re-using that `OrderId` is not tracked (documented engine boundary; the engine stores market data rather than a durable transaction ledger).
+To remain transparent about scope and environment boundaries:
+1. **Default Web Server (`server` / UI)**: The live HTTP/WebSocket dashboard still streams single-symbol synthetic order flow over JSON text WebSockets for visualization; multi-symbol real exchange replay ([`itch_replay`](crates/server/src/bin/itch_replay.rs)), live Binance `BTCUSDT` L2 reconciliation ([`verify_capture`](crates/server/src/bin/verify_capture.rs)), and the 48-byte binary UDP/XDP wire paths run via dedicated `server` binaries.
+2. **Linux `AF_XDP` & `perf` Unmeasured Here**: All benchmarks in this repo were measured on **Windows 11 (`i5-12500H`)** without `isolcpus`, `SCHED_FIFO`, or kernel bypass. [`xdp_t2t.rs`](crates/server/src/bin/xdp_t2t.rs) implements the Linux `AF_XDP` UMEM + Fill/Completion/RX/TX rings (pending an attached eBPF `XSKMAP` `bpf_redirect_map` hook and bare-metal Linux run; see [`docs/RUN_ON_LINUX.md`](docs/RUN_ON_LINUX.md)), and hardware `perf stat` / flamegraphs await a bare-metal Linux run via [`scripts/linux_perf.sh`](scripts/linux_perf.sh).
+3. **Reference `OrderBook` vs. `FlatBook`**: Reference [`OrderBook`](crates/engine/src/book.rs) retains `BTreeMap` + `VecDeque` ($O(n)$ cancel in level depth); [`FlatBook`](crates/engine/src/flat/mod.rs) achieves $O(1)$ cancel and $O(1)$ bitmap BBO within a configurable auto-recentering tick window (max `4,096` ticks). In full-day Nasdaq `itch_replay`, orders outside the `4,096`-tick inside band spill losslessly to a `FarWing` price-level cache.
+4. **Controlled Simulation in `mm_lab`**: [`mm_lab`](crates/server/src/bin/mm_lab.rs) models FIFO queue mechanics, uninformed vs. toxic regimes, and latency jitter on synthetic tapes rather than replaying historical `.obcap` or ITCH files with fee/rebate tiers; cross-venue multi-exchange streaming (OKX/Bybit + Arrow/Parquet) is not yet implemented.
+5. **Deterministic Candle Sequencing**: In `candles_1s`, `open` and `close` use `first(price, seq)` and `last(price, seq)` to sequence trades deterministically by monotonic sequence number when multiple trades execute within the same millisecond timestamp (`materialized_only = false`).
+6. **Duplicate Order IDs (Reference Book Boundary)**: While resting in the book, duplicate `OrderId`s are rejected; IDs of already filled/cancelled orders may be reused outside `OrderHandle` generation tracking.
 
 ---
 
