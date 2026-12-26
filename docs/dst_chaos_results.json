@@ -1,0 +1,28 @@
+{
+  "seeds": 1000,
+  "steps_per_seed": 500,
+  "determinism_seed42_sha256": "039865bd7f0f78b074d6dba961739ca2cad78aaa5200b7717fdd96150feb40bf",
+  "determinism_passed": true,
+  "totals": {
+    "seeds_run": 1000,
+    "total_steps": 500000,
+    "inbound_dropped": 16527,
+    "outbound_dropped": 152238,
+    "outbound_duplicated": 26830,
+    "rate_limited": 22151,
+    "disconnects_injected": 5889,
+    "fills_executed": 194545,
+    "duplicate_execs_caught": 6564,
+    "stale_events_ignored": 29371,
+    "overfills_prevented_by_oms": 27,
+    "hedges_emitted": 33201,
+    "hedges_blocked_reconciling": 40614,
+    "reconciliations": 6889,
+    "ghost_positions": 0,
+    "phantom_fills_live": 0,
+    "double_hedges": 0,
+    "overfills": 0,
+    "terminal_resurrections": 0,
+    "accounting_mismatches": 0
+  }
+}
