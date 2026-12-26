@@ -22,14 +22,15 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
-use engine::{Event, FlatBook, OrderBook, Side, Snapshot};
+use crossbeam_channel::{Receiver, Sender};
+use engine::{Event, EventSink, FlatBook, OrderBook, Side, Snapshot};
 use feed::Command;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::affinity::pin_thread_to_core;
 use crate::metrics::Metrics;
+use crate::spsc::{spsc_channel, SpscConsumer, SpscProducer};
 
 /// Configuration for engine and broadcaster thread execution.
 #[derive(Debug, Clone, Copy)]
@@ -183,9 +184,25 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Broadcaster thread execution loop.
+/// Inline `EventSink` writing matching events directly into the wait-free SPSC ring
+/// without going through an intermediate `Vec<Event>`.
+struct SpscEventSink<'a> {
+    tx: &'a mut SpscProducer<OutboundMessage>,
+    disconnected: bool,
+}
+
+impl EventSink for SpscEventSink<'_> {
+    #[inline(always)]
+    fn emit(&mut self, event: Event) {
+        if !self.disconnected && self.tx.push_spin(OutboundMessage::Event(event)).is_err() {
+            self.disconnected = true;
+        }
+    }
+}
+
+/// Broadcaster thread execution loop consuming from the wait-free SPSC ring.
 fn run_broadcaster(
-    outbound_rx: Receiver<OutboundMessage>,
+    mut outbound_rx: SpscConsumer<OutboundMessage>,
     broadcast: tokio::sync::broadcast::Sender<Arc<ServerEvent>>,
     db_tx: Option<Sender<TradeRow>>,
     metrics: Arc<Metrics>,
@@ -258,32 +275,21 @@ fn run_broadcaster(
     let mut spins = 0u32;
 
     loop {
-        match outbound_rx.try_recv() {
-            Ok(msg) => {
-                spins = 0;
-                handle_outbound(msg);
-            }
-            Err(crossbeam_channel::TryRecvError::Empty) => {
-                if spins < BROADCASTER_SPIN_LIMIT {
-                    std::hint::spin_loop();
-                    spins = spins.saturating_add(1);
-                } else {
-                    match outbound_rx.recv_timeout(Duration::from_millis(1)) {
-                        Ok(msg) => {
-                            spins = 0;
-                            handle_outbound(msg);
-                        }
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            }
-            Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+        if let Some(msg) = outbound_rx.try_pop() {
+            spins = 0;
+            handle_outbound(msg);
+        } else if outbound_rx.is_closed_and_empty() {
+            break;
+        } else if spins < BROADCASTER_SPIN_LIMIT {
+            std::hint::spin_loop();
+            spins = spins.saturating_add(1);
+        } else {
+            std::thread::sleep(Duration::from_micros(50));
         }
     }
 
-    // Drain remaining messages before dropping db_tx
-    while let Ok(msg) = outbound_rx.try_recv() {
+    // Drain any final messages before dropping db_tx.
+    while let Some(msg) = outbound_rx.try_pop() {
         handle_outbound(msg);
     }
 }
@@ -327,7 +333,8 @@ pub fn spawn_with_config(
                 }
             }
 
-            let (outbound_tx, outbound_rx) = bounded::<OutboundMessage>(config.outbound_capacity);
+            let (mut outbound_tx, outbound_rx) =
+                spsc_channel::<OutboundMessage>(config.outbound_capacity);
 
             let broadcaster_metrics = metrics.clone();
             let broadcaster_handle = std::thread::Builder::new()
@@ -337,10 +344,6 @@ pub fn spawn_with_config(
                 })
                 .expect("failed to spawn broadcaster thread");
 
-            let mut flat_events = match &engine {
-                EngineKind::Flat(flat) => Vec::with_capacity(flat.worst_case_event_capacity()),
-                EngineKind::Reference(_) => Vec::new(),
-            };
             let mut ref_events = Vec::new();
 
             let mut handle_command = |command: EngineCommand| -> bool {
@@ -351,39 +354,35 @@ pub fn spawn_with_config(
                             EngineKind::Reference(book) => {
                                 ref_events = command.apply(book);
                                 for ev in ref_events.drain(..) {
-                                    if outbound_tx.send(OutboundMessage::Event(ev)).is_err() {
+                                    if outbound_tx.push_spin(OutboundMessage::Event(ev)).is_err() {
                                         return false;
                                     }
                                 }
                             }
                             EngineKind::Flat(flat) => {
-                                flat_events.clear();
+                                let mut sink = SpscEventSink {
+                                    tx: &mut outbound_tx,
+                                    disconnected: false,
+                                };
                                 let res = match &command {
                                     Command::Limit(order) => {
-                                        flat.submit_limit_into(order.clone(), &mut flat_events)
+                                        flat.submit_limit_to_sink(order.clone(), &mut sink)
                                     }
                                     Command::Market { id, side, qty } => {
-                                        flat.submit_market_into(*id, *side, *qty, &mut flat_events)
+                                        flat.submit_market_to_sink(*id, *side, *qty, &mut sink)
                                     }
-                                    Command::Cancel(id) => flat.cancel_into(*id, &mut flat_events),
+                                    Command::Cancel(id) => flat.cancel_to_sink(*id, &mut sink),
                                     Command::Modify {
                                         id,
                                         new_qty,
                                         new_price,
-                                    } => flat.modify_into(
-                                        *id,
-                                        *new_qty,
-                                        *new_price,
-                                        &mut flat_events,
-                                    ),
+                                    } => flat.modify_to_sink(*id, *new_qty, *new_price, &mut sink),
                                 };
                                 if let Err(err) = res {
                                     warn!("FlatBook command error: {err:?}");
                                 }
-                                for ev in flat_events.drain(..) {
-                                    if outbound_tx.send(OutboundMessage::Event(ev)).is_err() {
-                                        return false;
-                                    }
+                                if sink.disconnected {
+                                    return false;
                                 }
                             }
                         }
@@ -391,7 +390,8 @@ pub fn spawn_with_config(
                     }
                     EngineCommand::Snapshot { depth, respond } => {
                         let snapshot = engine.snapshot(depth);
-                        let _ = outbound_tx.send(OutboundMessage::Snapshot { snapshot, respond });
+                        let _ =
+                            outbound_tx.push_spin(OutboundMessage::Snapshot { snapshot, respond });
                         true
                     }
                     EngineCommand::Shutdown => false,

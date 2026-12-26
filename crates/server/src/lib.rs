@@ -16,10 +16,14 @@
 
 pub mod affinity;
 pub mod api;
+pub mod binary_wire;
 pub mod db;
 pub mod engine_thread;
 pub mod metrics;
+pub mod risk;
+pub mod spsc;
 pub mod state;
+pub mod wal;
 pub mod ws;
 
 use std::sync::atomic::{AtomicU64, Ordering};
