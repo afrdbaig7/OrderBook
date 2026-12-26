@@ -7,6 +7,7 @@ description = "Single-writer engine thread, WebSocket market data, batched Times
 default-run = "server"
 
 [dependencies]
+bench = { path = "../bench" }
 engine = { path = "../engine" }
 feed = { path = "../feed" }
 tokio = { workspace = true }
@@ -45,3 +46,31 @@ path = "src/bin/e2e_latency.rs"
 [[bin]]
 name = "ws_probe"
 path = "src/bin/ws_probe.rs"
+
+[[bin]]
+name = "udp_t2t"
+path = "src/bin/udp_t2t.rs"
+
+[[bin]]
+name = "itch_replay"
+path = "src/bin/itch_replay.rs"
+
+[[bin]]
+name = "verify_capture"
+path = "src/bin/verify_capture.rs"
+
+[[bin]]
+name = "proof_run"
+path = "src/bin/proof_run.rs"
+
+[[bin]]
+name = "chaos_sim"
+path = "src/bin/chaos_sim.rs"
+
+[[bin]]
+name = "mm_lab"
+path = "src/bin/mm_lab.rs"
+
+[[bin]]
+name = "xdp_t2t"
+path = "src/bin/xdp_t2t.rs"
