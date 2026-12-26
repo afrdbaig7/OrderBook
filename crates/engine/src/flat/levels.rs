@@ -262,6 +262,69 @@ impl LevelSide {
     pub fn is_empty(&self) -> bool {
         self.summary == 0
     }
+
+    /// Lowest occupied tick index on this side (O(1) via `trailing_zeros`).
+    #[inline(always)]
+    pub fn min_tick(&self) -> Option<usize> {
+        self.best_ask_tick()
+    }
+
+    /// Highest occupied tick index on this side (O(1) via `leading_zeros`).
+    #[inline(always)]
+    pub fn max_tick(&self) -> Option<usize> {
+        self.best_bid_tick()
+    }
+
+    /// Shifts every occupied level by `delta` (`new_tick = old_tick + delta`) in-place
+    /// with zero heap allocations, rebuilding the summary/word bitmap and updating
+    /// `slot.price_tick` for every resting order on this side.
+    ///
+    /// Caller must verify beforehand that every occupied tick stays within `[0, tick_count)`.
+    pub fn shift_levels(&mut self, delta: isize, arena: &mut super::arena::OrderArena) {
+        if delta == 0 || self.summary == 0 {
+            return;
+        }
+
+        // Clear bitmap first; we set new bits as levels move.
+        self.words.fill(0);
+        self.summary = 0;
+
+        if delta < 0 {
+            let shift = (-delta) as usize;
+            for old_tick in shift..self.tick_count {
+                let level = self.levels[old_tick];
+                if level.order_count > 0 {
+                    let new_tick = old_tick - shift;
+                    self.levels[new_tick] = level;
+                    self.levels[old_tick] = Level::default();
+                    self.set_bit(new_tick);
+                    let mut curr = level.head;
+                    while curr != SENTINEL {
+                        let slot = arena.get_mut(curr).expect("valid slot");
+                        slot.price_tick = new_tick as u32;
+                        curr = slot.next;
+                    }
+                }
+            }
+        } else {
+            let shift = delta as usize;
+            for old_tick in (0..self.tick_count - shift).rev() {
+                let level = self.levels[old_tick];
+                if level.order_count > 0 {
+                    let new_tick = old_tick + shift;
+                    self.levels[new_tick] = level;
+                    self.levels[old_tick] = Level::default();
+                    self.set_bit(new_tick);
+                    let mut curr = level.head;
+                    while curr != SENTINEL {
+                        let slot = arena.get_mut(curr).expect("valid slot");
+                        slot.price_tick = new_tick as u32;
+                        curr = slot.next;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Price ladder containing both bid and ask sides.
@@ -325,6 +388,77 @@ impl PriceLadder {
             Side::Bid => self.bids.best_bid_tick(),
             Side::Ask => self.asks.best_ask_tick(),
         }
+    }
+
+    /// Recenters the dense tick window around `target_price` without heap allocation,
+    /// provided all currently resting orders fit inside the new window alongside `target_price`.
+    ///
+    /// Returns `Some(true)` if the window shifted, `Some(false)` if `target_price` was already
+    /// inside the window, or `None` if live resting orders span too wide to fit.
+    pub fn recenter_to(
+        &mut self,
+        target_price: u64,
+        arena: &mut super::arena::OrderArena,
+    ) -> Option<bool> {
+        let tc = self.tick_count as u64;
+        if target_price == 0 || target_price > crate::types::MAX_PRICE {
+            return None;
+        }
+        if target_price >= self.base_price && target_price < self.base_price + tc {
+            return Some(false);
+        }
+
+        let half = tc / 2;
+        let max_base = crate::types::MAX_PRICE.saturating_sub(tc - 1).max(1);
+        let ideal_base = target_price.saturating_sub(half).clamp(1, max_base);
+
+        // Compute extreme prices across all live orders.
+        let mut min_live = target_price;
+        let mut max_live = target_price;
+        for side in [&self.bids, &self.asks] {
+            if let Some(t) = side.min_tick() {
+                min_live = min_live.min(self.tick_to_price(t).0);
+            }
+            if let Some(t) = side.max_tick() {
+                max_live = max_live.max(self.tick_to_price(t).0);
+            }
+        }
+
+        // Cannot fit if the live spread plus target exceeds tick_count.
+        if max_live - min_live >= tc {
+            return None;
+        }
+
+        // Adjust ideal_base minimally so [new_base, new_base + tc) covers [min_live, max_live].
+        let mut new_base = ideal_base;
+        if min_live < new_base {
+            new_base = min_live;
+        }
+        if max_live >= new_base + tc {
+            new_base = max_live - tc + 1;
+        }
+        new_base = new_base.clamp(1, max_base);
+
+        if min_live < new_base || max_live >= new_base + tc {
+            return None;
+        }
+
+        if new_base == self.base_price {
+            return Some(false);
+        }
+
+        let delta = self.base_price as i128 - new_base as i128;
+        if delta.unsigned_abs() >= self.tick_count as u128 {
+            debug_assert!(self.bids.is_empty() && self.asks.is_empty());
+            self.base_price = new_base;
+            return Some(true);
+        }
+
+        let shift = delta as isize;
+        self.bids.shift_levels(shift, arena);
+        self.asks.shift_levels(shift, arena);
+        self.base_price = new_base;
+        Some(true)
     }
 }
 

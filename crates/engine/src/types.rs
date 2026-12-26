@@ -69,6 +69,60 @@ pub const MAX_ORDER_ID: u64 = MAX_SAFE_INTEGER;
 /// Enforces bounded memory for complete L2 snapshot reconstructions.
 pub const MAX_BOOK_LEVELS_PER_SIDE: usize = 10_000;
 
+/// Generation-checked direct slot handle returned by [`FlatBook`](crate::FlatBook).
+///
+/// Allows O(1) cancel/modify directly into the preallocated arena without hashing
+/// the client `OrderId` on the hot path. The `gen` field prevents ABA bugs when
+/// an arena slot is freed and reused for a newer order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OrderHandle {
+    pub slot: u32,
+    pub gen: u32,
+}
+
+impl OrderHandle {
+    pub const INVALID: Self = Self {
+        slot: u32::MAX,
+        gen: 0,
+    };
+
+    #[inline(always)]
+    pub const fn is_valid(self) -> bool {
+        self.slot != u32::MAX && self.gen != 0
+    }
+}
+
+/// Time-in-force qualifier for limit orders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeInForce {
+    /// Good-Til-Cancel: match crossing liquidity and rest any remainder.
+    #[default]
+    Gtc,
+    /// Immediate-or-Cancel: match immediately available liquidity, drop remainder.
+    Ioc,
+    /// Fill-or-Kill: fill entire quantity immediately or reject without side effects.
+    Fok,
+    /// Post-Only (Add-Liquidity-Only): reject if order would immediately cross.
+    PostOnly,
+}
+
+/// Self-Trade Prevention (STP) policy when an aggressive order meets a resting
+/// order with the same non-zero `owner_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StpMode {
+    /// Disabled (default): allows self-matching.
+    #[default]
+    None,
+    /// Cancel the resting maker order and continue matching remaining taker qty.
+    CancelResting,
+    /// Reject/cancel the aggressive taker remainder; leave resting order untouched.
+    CancelTaker,
+    /// Cancel both the resting maker order and the aggressive taker remainder.
+    CancelBoth,
+}
+
 /// Why a request was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +150,18 @@ pub enum RejectReason {
     /// Market order's remainder dropped after liquidity ran out.
     #[error("market order unfilled")]
     MarketUnfilled,
+    /// Post-only limit order would cross the opposing best price.
+    #[error("post-only order would cross")]
+    PostOnlyWouldCross,
+    /// Fill-or-kill order could not be fully filled immediately.
+    #[error("fill-or-kill order unfilled")]
+    FokUnfilled,
+    /// Immediate-or-cancel order had unfilled remainder dropped.
+    #[error("immediate-or-cancel order unfilled")]
+    IocUnfilled,
+    /// Cancelled by self-trade prevention policy.
+    #[error("self-trade prevented")]
+    SelfTradePrevented,
 }
 
 /// Engine events. Every event carries a monotonically increasing `seq`.
