@@ -5,8 +5,10 @@
 
 pub mod client;
 pub mod feed;
+pub mod itch;
 pub mod wire;
 
 pub use client::ClientBook;
 pub use feed::{apply_to_wire, Command, FeedConfig, SyntheticFeed};
+pub use itch::{decode_message, ItchError, ItchFrameIter, ItchMessage};
 pub use wire::{messages_from_events, Message};
