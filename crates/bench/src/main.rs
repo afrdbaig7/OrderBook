@@ -2,6 +2,7 @@
 
 use clap::{Parser, Subcommand};
 
+use bench::ab_bench::run_ab_comparisons;
 use bench::calibrate::{calibrate_timer, print_calibration_report};
 use bench::harness::{evaluate_primary_workloads, print_evaluation_table};
 use bench::profile_costs::run_all_cost_profiles;
@@ -30,6 +31,11 @@ pub enum Commands {
         #[arg(long, default_value_t = 1_000_000)]
         samples: usize,
     },
+    /// Runs A/B micro-benchmarks: IdIndex vs OrderHandle, Vec<Event> vs EventSink, warm vs cold cache
+    Ab {
+        #[arg(long, default_value_t = 500_000)]
+        iters: usize,
+    },
 }
 
 fn run_evaluation(samples: usize) {
@@ -57,6 +63,9 @@ fn main() {
         }
         Some(Commands::Evaluate { samples }) => {
             run_evaluation(samples);
+        }
+        Some(Commands::Ab { iters }) => {
+            run_ab_comparisons(iters);
         }
         None => {
             // Default: run full evaluation with 1,000,000 samples

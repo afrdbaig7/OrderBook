@@ -4,9 +4,12 @@
 //! Every generator is seeded (`ChaCha8Rng`) so runs are reproducible across
 //! processes and machines. Prices are integer ticks around [`BASE_PRICE`].
 
+pub mod ab_bench;
 pub mod calibrate;
 pub mod harness;
 pub mod profile_costs;
+pub mod safe_vs_unsafe;
+pub mod svg;
 pub mod timer;
 pub mod workload;
 
