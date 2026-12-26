@@ -19,3 +19,6 @@ web/*.tsbuildinfo
 # Release verification artifacts
 /dist/
 
+# Large local exchange market-data captures (never commit)
+/data/
+
